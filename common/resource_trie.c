@@ -1,8 +1,20 @@
 #include "resource_trie.h"
+#include "bm_config.h"
 #include "bm_os.h"
+#include <assert.h>
+#include <stddef.h>
 #include <string.h>
 
+#ifndef bm_max_resource_trie_nodes
+#define bm_max_resource_trie_nodes 128
+#endif
+
+#ifndef bm_resource_segments_size
+#define bm_resource_segments_size (bm_max_resource_trie_nodes * 64)
+#endif
+
 #define is_separator(t) (*t == '/')
+#define segment_obj_size (sizeof(SegmentObj))
 
 typedef bool (*MatchCb)(ResourceTrieElement *current, void *arg);
 
@@ -32,6 +44,127 @@ typedef struct {
   BmTopicLength topic_length;
 } WildcardMatchCtx;
 
+typedef struct {
+  uint32_t element_idx : 22;
+  uint32_t length : 9;
+  uint32_t valid : 1;
+} SegmentObj;
+
+static_assert(sizeof(SegmentObj) == 4, "SegmentObj invalid size");
+
+typedef struct {
+  char segments[bm_resource_segments_size];
+  uint32_t offset;
+} SegmentPool;
+
+typedef struct {
+  ResourceTrieElement elements[bm_max_resource_trie_nodes];
+  uint32_t next_idx;
+} ElementPool;
+
+struct MemoryCtx {
+  ElementPool elements;
+  SegmentPool segments;
+};
+
+static struct MemoryCtx memory = {0};
+
+static void compress_segments(void) {
+  SegmentPool *pool = &memory.segments;
+  uint32_t read = 0, write = 0;
+  printf("here!\n");
+
+  while (read < pool->offset) {
+    char *r = &pool->segments[read];
+    SegmentObj obj;
+    memcpy(&obj, r, segment_obj_size);
+    uint32_t size = segment_obj_size + obj.length;
+    if (obj.valid) {
+      ResourceTrieElement *element = &memory.elements.elements[obj.element_idx];
+      char *w = (char *)&pool->segments[write];
+      memmove(w, r, size);
+      element->segment = w + segment_obj_size;
+      write += size;
+    }
+    read += size;
+  }
+  pool->offset = write;
+}
+
+static bool reserve_segment(uint16_t size) {
+  SegmentPool *pool = &memory.segments;
+  uint32_t left = bm_resource_segments_size - pool->offset;
+  if (size > left) {
+    compress_segments();
+    left = bm_resource_segments_size - pool->offset;
+  }
+  return size <= left;
+}
+
+static char *alloc_segment(ResourceTrieElement *element, uint16_t length) {
+  SegmentPool *pool = &memory.segments;
+  uint16_t to_alloc = segment_obj_size + length;
+  if (!reserve_segment(to_alloc)) {
+    return NULL;
+  }
+
+  SegmentObj obj = {
+      .element_idx = element - memory.elements.elements,
+      .length = length,
+      .valid = true,
+  };
+  char *w = &pool->segments[pool->offset];
+  memcpy(w, &obj, segment_obj_size);
+  pool->offset += to_alloc;
+
+  return w + segment_obj_size;
+}
+
+static void free_segment(const char *segment) {
+  if (!segment) {
+    return;
+  }
+
+  SegmentObj obj;
+  char *obj_loc = (char *)segment - segment_obj_size;
+  memcpy(&obj, obj_loc, segment_obj_size);
+  uint16_t to_free = segment_obj_size + obj.length;
+
+  obj.valid = false;
+  memcpy(obj_loc, &obj, segment_obj_size);
+
+  SegmentPool *pool = &memory.segments;
+  if (obj_loc + to_free == &pool->segments[pool->offset]) {
+    pool->offset -= to_free;
+  }
+}
+
+static ResourceTrieElement *alloc_resource(void) {
+  ElementPool *pool = &memory.elements;
+  ResourceTrieElement *ret = NULL;
+
+  for (uint32_t i = 0; i < bm_max_resource_trie_nodes; i++) {
+    ret = &pool->elements[pool->next_idx];
+    if (!ret->segment) {
+      // This is a free resource!
+      break;
+    }
+    ret = NULL;
+    pool->next_idx++;
+    pool->next_idx %= bm_max_resource_trie_nodes;
+  }
+
+  return ret;
+}
+
+static void free_resource(ResourceTrieElement *element) {
+  if (!element) {
+    return;
+  }
+
+  *element = (ResourceTrieElement){0};
+}
+
 static const char *increment_past_separator(const char *topic) {
   while (is_separator(topic)) {
     topic++;
@@ -45,16 +178,16 @@ static inline bool topic_has_wildcard(const char *topic, BmTopicLength len) {
 
 static ResourceTrieElement *alloc_element(const char *segment,
                                           BmTopicLength segment_length) {
-  ResourceTrieElement *element = bm_malloc(sizeof(ResourceTrieElement));
+  ResourceTrieElement *element = alloc_resource();
   if (!element) {
     return NULL;
   }
 
   uint32_t segment_size = segment_length + 1;
   *element = (ResourceTrieElement){0};
-  element->segment = (const char *)bm_malloc(segment_size);
+  element->segment = alloc_segment(element, segment_size);
   if (!element->segment) {
-    bm_free(element);
+    free_resource(element);
     return NULL;
   }
   strncpy((void *)element->segment, segment, segment_length);
@@ -66,8 +199,8 @@ static ResourceTrieElement *alloc_element(const char *segment,
 }
 
 static void free_element(ResourceTrieElement *element) {
-  bm_free((void *)element->segment);
-  bm_free(element);
+  free_segment(element->segment);
+  free_resource(element);
 }
 
 static void add_child(ResourceTrieElement *parent, ResourceTrieElement *child,
@@ -113,7 +246,7 @@ static bool check_and_compress(ResourceTrieRoot *root,
 
   // Add 1 for separator
   uint32_t combined_length = child_length + parent_length + 1;
-  char *new_segment = (char *)bm_malloc(combined_length + 1);
+  char *new_segment = alloc_segment(parent, combined_length + 1);
   if (!new_segment) {
     return false;
   }
@@ -133,7 +266,7 @@ static bool check_and_compress(ResourceTrieRoot *root,
   parent->segment_length = combined_length;
   parent->sibling = sibling;
 
-  bm_free((void *)old_parent_segment);
+  free_segment(old_parent_segment);
   free_element(child);
 
   return true;
@@ -413,6 +546,10 @@ static BmErr exact_match(ResourceTrieRoot *root, const char **topic,
 static ResourceTrieElement *split_element(ResourceTrieElement *parent,
                                           ResourceTrieElement *child,
                                           BmTopicLength split_length) {
+  if (!reserve_segment(child->segment_length + 2 * segment_obj_size)) {
+    return NULL;
+  }
+
   const char *prefix = child->segment;
 
   // Assign suffix to original segment
@@ -420,7 +557,7 @@ static ResourceTrieElement *split_element(ResourceTrieElement *parent,
   suffix = increment_past_separator(suffix);
   BmTopicLength suffix_len = strlen(suffix) + 1;
 
-  char *tmp_segment = (char *)bm_malloc(suffix_len);
+  char *tmp_segment = alloc_segment(child, suffix_len);
   if (!tmp_segment) {
     return NULL;
   }
@@ -434,11 +571,11 @@ static ResourceTrieElement *split_element(ResourceTrieElement *parent,
   // Create the split element which will have the prefix
   ResourceTrieElement *split = alloc_element(prefix, split_length);
   if (!split) {
-    bm_free(tmp_segment);
+    free_segment(tmp_segment);
     return NULL;
   }
 
-  bm_free((void *)child->segment);
+  free_segment(child->segment);
   child->segment = tmp_segment;
   child->segment_length = suffix_len - 1;
 

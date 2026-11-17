@@ -11,4 +11,6 @@
 #define bm_metrics_enabled 1
 #endif
 
+#define bm_max_resource_trie_nodes 128
+
 #endif
