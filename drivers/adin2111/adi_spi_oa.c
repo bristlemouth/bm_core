@@ -1138,6 +1138,10 @@ static adi_eth_Result_e oaCreateNextChunk(adi_mac_Device_t *hDevice, uint8_t *pB
                 oaTxHeader.SWO = swo;
 
                 oaTxHeader.TMSC = (uint32_t)(pFrame->pBufDesc->egressCapt);
+
+#if defined(CONFIG_ETH_ADIN2111)
+                oaTxHeader.VS = pFrame->pBufDesc->port & 0x1;
+#endif
             }
         }
 
